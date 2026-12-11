@@ -1,4 +1,1 @@
-get m_bms_battery_pack_anomaly
-get m_bms_pitch_current
-get m_bms_aft_current
-get m_bms_ebay_current
+put u_alt_reqd_good_in_a_row 3

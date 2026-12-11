@@ -26,9 +26,10 @@ ones the parser extracts)::
 
 The parser watches for these patterns:
 
-``Carrier Detect found``
-    Signals the start of a new surfacing.  The parser begins
-    collecting data.
+``Carrier Detect found`` (or ``CONNECT ...`` / ``Iridium console active``)
+    Signals the start of a new call.  The parser begins collecting
+    data.  These lines are sometimes missing, so a ``Vehicle Name:``
+    line also starts a block.
 
 ``Vehicle Name: osu685``
     The glider's self-reported name.  Stored in
@@ -74,7 +75,7 @@ from __future__ import annotations
 import contextlib
 import re
 from dataclasses import dataclass, field
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 
 from sfmc_api.coordinates import dddmm_to_decimal
 
@@ -177,8 +178,18 @@ class SurfacingEvent:
 
 # ── Compiled regex patterns ─────────────────────────────────────────
 
-#: Trigger: a new Iridium connection has started.
-CARRIER_DETECT_RE = re.compile(r"Carrier Detect found")
+#: A new Iridium call has started.  SFMC normally prints "Connection Event:
+#: Carrier Detect found." first, but it is sometimes missing, so the modem's
+#: ``CONNECT 4800/...`` and the glider's "Iridium console active" count too.
+#: Seeing one starts a new block and clears the duplicate check (a new call
+#: is always a new surfacing).
+CARRIER_DETECT_RE = re.compile(r"Carrier Detect found|^\s*CONNECT \d|Iridium console active")
+
+#: Two blocks are the same GPS fix if lat/lon match exactly and the fix
+#: times (Curr Time - "secs ago") agree within this many seconds.  Only
+#: checked within one call: a call-start line or flush() clears it, so a
+#: glider that surfaces again without a new fix is still a new surfacing.
+SAME_FIX_S = 30.0
 
 #: ``Vehicle Name: osu685``
 VEHICLE_NAME_RE = re.compile(r"Vehicle Name:\s*(\S+)")
@@ -219,13 +230,21 @@ class DialogParser:
     The parser transitions through two states:
 
     ``IDLE``
-        Waiting for a ``Carrier Detect found`` line.
+        Waiting for the start of a status block: a call-start line
+        (``Carrier Detect found``, ``CONNECT ...``, ``Iridium console
+        active``) or a ``Vehicle Name:`` line.
 
     ``SURFACING``
         Collecting telemetry.  A :class:`SurfacingEvent` is emitted
         once a GPS fix and at least one sensor line have been seen
         and the next line is *not* a sensor line (e.g. the
         ``ABORT HISTORY`` line, a blank, or any other non-sensor text).
+
+    Every status block starts with ``Vehicle Name:``, so a missing
+    call-start line no longer loses the surfacing.  The glider repeats
+    the block during a call ("Glider ... at surface."); a repeat with the
+    same GPS fix (see :data:`SAME_FIX_S`) is not
+    emitted again.  Call-start lines and :meth:`flush` clear that check.
     """
 
     def __init__(self) -> None:
@@ -234,14 +253,18 @@ class DialogParser:
         self._has_gps: bool = False
         self._has_sensors: bool = False
         self._in_sensor_block: bool = False
+        #: (fix time, lat ddmm, lon ddmm, Curr Time) of the last emitted event
+        self._last_fix: tuple[datetime | None, float | None, float | None, datetime | None] | None = None
 
     def reset(self) -> None:
-        """Discard any partially collected surfacing data."""
+        """Discard any partially collected surfacing data and the
+        duplicate check (the next complete block is always emitted)."""
         self._state = "IDLE"
         self._current = None
         self._has_gps = False
         self._has_sensors = False
         self._in_sensor_block = False
+        self._last_fix = None
 
     def feed_line(self, line: str) -> SurfacingEvent | None:
         """Process one dialog line.
@@ -261,28 +284,38 @@ class DialogParser:
 
     # ── State handlers ──────────────────────────────────────────
 
+    def _start_block(self, line: str) -> None:
+        self._state = "SURFACING"
+        self._current = SurfacingEvent()
+        self._current.raw_lines.append(line)
+        self._has_gps = False
+        self._has_sensors = False
+        self._in_sensor_block = False
+
     def _handle_idle(self, line: str) -> SurfacingEvent | None:
         if CARRIER_DETECT_RE.search(line):
-            self._state = "SURFACING"
-            self._current = SurfacingEvent()
-            self._current.raw_lines.append(line)
-            self._has_gps = False
-            self._has_sensors = False
-            self._in_sensor_block = False
+            self._last_fix = None  # new call: never a duplicate
+            self._start_block(line)
+        elif VEHICLE_NAME_RE.search(line):
+            self._start_block(line)
+            self._try_vehicle_name(line)
         return None
 
     def _handle_surfacing(self, line: str) -> SurfacingEvent | None:
         assert self._current is not None
 
-        # Check if a new surfacing starts (emit current if ready).
+        # A new call starts: emit the current block if ready, start fresh.
         if CARRIER_DETECT_RE.search(line):
             result = self._try_emit()
-            # Start fresh surfacing.
-            self._current = SurfacingEvent()
-            self._current.raw_lines.append(line)
-            self._has_gps = False
-            self._has_sensors = False
-            self._in_sensor_block = False
+            self._last_fix = None
+            self._start_block(line)
+            return result
+
+        # A second "Vehicle Name:" means a new status block.
+        if VEHICLE_NAME_RE.search(line) and self._current.vehicle_name is not None:
+            result = self._try_emit()
+            self._start_block(line)
+            self._try_vehicle_name(line)
             return result
 
         self._current.raw_lines.append(line)
@@ -362,7 +395,8 @@ class DialogParser:
     # ── Helpers ─────────────────────────────────────────────────
 
     def _try_emit(self) -> SurfacingEvent | None:
-        """Return the current event if it has GPS + sensors, else None."""
+        """Return the current event if it has GPS + sensors and is not a
+        repeat of the last emitted fix, else None."""
         if self._has_gps and self._has_sensors and self._current is not None:
             event = self._current
             self._current = None
@@ -370,6 +404,10 @@ class DialogParser:
             self._has_gps = False
             self._has_sensors = False
             self._in_sensor_block = False
+            fix = _fix_key(event)
+            if self._last_fix is not None and _same_fix(self._last_fix, fix):
+                return None
+            self._last_fix = fix
             return event
         return None
 
@@ -383,8 +421,23 @@ class DialogParser:
             A :class:`SurfacingEvent` if sufficient data was collected,
             otherwise ``None``.
         """
-        if self._state == "SURFACING":
-            result = self._try_emit()
-            self.reset()
-            return result
-        return None
+        result = self._try_emit() if self._state == "SURFACING" else None
+        self.reset()
+        return result
+
+
+def _fix_key(ev: SurfacingEvent) -> tuple[datetime | None, float | None, float | None, datetime | None]:
+    """(GPS fix time, lat ddmm, lon ddmm, Curr Time) for the duplicate check."""
+    fix_t = None
+    if ev.timestamp is not None and ev.gps_age_secs is not None and ev.gps_age_secs < 1e6:
+        fix_t = ev.timestamp - timedelta(seconds=ev.gps_age_secs)
+    return (fix_t, ev.gps_lat_ddmm, ev.gps_lon_ddmm, ev.timestamp)
+
+
+def _same_fix(a: tuple, b: tuple) -> bool:
+    """True if *b* repeats the GPS fix of *a*."""
+    fa, lat_a, lon_a, _ = a
+    fb, lat_b, lon_b, _ = b
+    if lat_a != lat_b or lon_a != lon_b:
+        return False
+    return not (fa is not None and fb is not None and abs((fb - fa).total_seconds()) > SAME_FIX_S)

@@ -191,6 +191,8 @@ class TestDialogParserIdleState:
     """Parser ignores non-surfacing lines when idle."""
 
     def test_no_event_before_carrier_detect(self) -> None:
+        # "Vehicle Name:" starts a block now, but GPS alone (no sensors)
+        # still isn't a surfacing.
         parser = DialogParser()
         for line in [
             "some random output",
@@ -361,3 +363,105 @@ def _parse_sample() -> SurfacingEvent:
     event = parser.flush()
     assert event is not None, "Sample surfacing should produce an event"
     return event
+
+
+# ── Missing call-start line, repeated status blocks ─────────────────
+
+# Real hal_1002 call, 2026-12-11: SFMC sent no "Carrier Detect found" line,
+# and the glider repeated its status block ("at surface") with the same fix.
+HAL_CALL = [
+    "CONNECT 4800/ARQ/V32/LAPM",
+    "3213426    Iridium console active and ready...",
+    "Vehicle Name: hal_1002",
+    "Curr Time: Fri Dec 11 01:08:11 2026 MT: 3213426",
+    "DR  Location:  4852.573 N -12512.677 E measured     60.583 secs ago",
+    "GPS TooFar:   69696969.000 N 69696969.000 E measured     1e+308 secs ago",
+    "GPS Invalid :  4851.444 N -12514.735 E measured    156.654 secs ago",
+    "GPS Location:  4852.573 N -12512.677 E measured      61.64 secs ago",
+    "   sensor:c_autoballast_state(enum)=2             271.888 secs ago",
+    "   sensor:m_battery(volts)=14.2186698218241        59.685 secs ago",
+    "ABORT HISTORY: total since reset: 1",
+    "3213427    No login script found for processing.",
+    ":OOD:digifin_mgr_ctrl:OUT OF DEADBAND: M_FIN:0.0347 C_FIN:0.0000",
+    "Glider hal_1002 at surface.",
+    "Because:pitch not commanded [behavior surface_4 start_when = 2.0]",
+    "MissionName:south.mi MissionNum:hal_1002-2026-306-4-293 (0352.0293)",
+    "Vehicle Name: hal_1002",
+    "Curr Time: Fri Dec 11 01:09:14 2026 MT: 3213490",
+    "DR  Location:  4852.573 N -12512.677 E measured    123.554 secs ago",
+    "GPS Location:  4852.573 N -12512.677 E measured     124.61 secs ago",
+    "   sensor:c_autoballast_state(enum)=2             334.858 secs ago",
+    "Behavior Name   ...",
+]
+
+
+def _feed(parser: DialogParser, lines: list[str]) -> list[SurfacingEvent]:
+    return [ev for line in lines if (ev := parser.feed_line(line)) is not None]
+
+
+class TestDialogParserRobustStart:
+    """Surfacings are found without "Carrier Detect found"."""
+
+    def test_hal_call_without_carrier_detect(self) -> None:
+        events = _feed(DialogParser(), HAL_CALL)
+        assert len(events) == 1  # the "at surface" repeat is the same fix
+        ev = events[0]
+        assert ev.vehicle_name == "hal_1002"
+        assert ev.timestamp == datetime(2026, 12, 11, 1, 8, 11, tzinfo=UTC)
+        assert ev.gps_lat_ddmm == 4852.573
+
+    def test_vehicle_name_alone_starts_block(self) -> None:
+        events = _feed(DialogParser(), SAMPLE_SURFACING[2:])  # no call-start line
+        assert len(events) == 1
+        assert events[0].vehicle_name == "osu685"
+
+    def test_carrier_detect_variants(self) -> None:
+        assert CARRIER_DETECT_RE.search("CONNECT 4800/ARQ/V32/LAPM")
+        assert CARRIER_DETECT_RE.search("3213426    Iridium console active and ready...")
+        assert not CARRIER_DETECT_RE.search("NO CARRIER")
+        assert not CARRIER_DETECT_RE.search("Connection Event: Carrier Detect lost.")
+
+
+class TestDialogParserDuplicateFix:
+    """Repeated status blocks with the same GPS fix are emitted once."""
+
+    @staticmethod
+    def _block(curr: str, gps_age: str, lat: str = "4852.573") -> list[str]:
+        return [
+            "Vehicle Name: hal_1002",
+            f"Curr Time: Fri Dec 11 {curr} 2026 MT: 1",
+            f"GPS Location:  {lat} N -12512.677 E measured     {gps_age} secs ago",
+            "   sensor:m_battery(volts)=14.2        59.685 secs ago",
+            "ABORT HISTORY: total since reset: 1",
+        ]
+
+    def test_new_fix_in_same_call_is_emitted(self) -> None:
+        p = DialogParser()
+        lines = self._block("01:08:11", "61.64") + self._block("01:15:00", "5.0", lat="4852.600")
+        assert len(_feed(p, lines)) == 2
+
+    def test_same_position_later_fix_is_emitted(self) -> None:
+        # Same lat/lon but the fix times differ by more than SAME_FIX_S.
+        p = DialogParser()
+        lines = self._block("01:08:11", "61.64") + self._block("01:10:00", "10.0")
+        assert len(_feed(p, lines)) == 2
+
+    def test_new_call_resets_duplicate_check(self) -> None:
+        # Glider surfaces again without a new GPS fix: still a surfacing.
+        p = DialogParser()
+        lines = (["CONNECT 4800/ARQ/V32/LAPM"] + self._block("01:08:11", "61.64")
+                 + ["CONNECT 4800/ARQ/V32/LAPM"] + self._block("01:09:14", "124.61"))
+        assert len(_feed(p, lines)) == 2
+
+    def test_flush_resets_duplicate_check(self) -> None:
+        p = DialogParser()
+        assert len(_feed(p, self._block("01:08:11", "61.64"))) == 1
+        p.flush()
+        assert len(_feed(p, self._block("01:09:14", "124.61"))) == 1
+
+    def test_late_repeat_in_same_call_is_duplicate(self) -> None:
+        # Seen on maria_997 / wall_e_652: the status block repeated ~10 min
+        # into a long call, same fix.  Still one surfacing.
+        p = DialogParser()
+        lines = self._block("01:08:11", "61.64") + self._block("01:20:11", "781.64")
+        assert len(_feed(p, lines)) == 1
